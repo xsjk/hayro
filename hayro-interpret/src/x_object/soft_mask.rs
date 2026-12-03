@@ -1,4 +1,5 @@
 use super::form::FormXObject;
+use crate::cache::FormContents;
 use crate::color::{Color, ColorComponents, ColorSpace};
 use crate::context::{Context, InterpreterCache};
 use crate::device::Device;
@@ -32,6 +33,7 @@ struct Repr<'a> {
     dict_key: u128,
     parent_resources_key: Option<u128>,
     group: FormXObject<'a>,
+    group_contents: FormContents<'a>,
     mask_type: MaskType,
     parent_resources: Resources<'a>,
     root_transform: Affine,
@@ -85,6 +87,7 @@ impl<'a> SoftMask<'a> {
     ) -> Option<Self> {
         let group_stream = dict.get::<Stream<'_>>(G)?;
         let group = FormXObject::new(&group_stream)?;
+        let group_contents = context.decode_form(&group_stream)?;
         let transfer_function = dict
             .get::<Object<'_>>(TR)
             .and_then(|o| Function::new(&o))
@@ -92,7 +95,7 @@ impl<'a> SoftMask<'a> {
         let (mask_type, background) = match dict.get::<Name<'_>>(S)?.deref() {
             LUMINOSITY => {
                 let cs = ColorSpace::new(
-                    group.dict.get::<Dict<'_>>(GROUP)?.get::<Object<'_>>(CS)?,
+                    group_stream.dict().get::<Dict<'_>>(GROUP)?.get::<Object<'_>>(CS)?,
                     &context.interpreter_cache.object_cache,
                 )?;
                 let color = dict
@@ -119,6 +122,7 @@ impl<'a> SoftMask<'a> {
             dict_key: dict.cache_key(),
             parent_resources_key,
             group,
+            group_contents,
             mask_type,
             root_transform: context.ctm(),
             transfer_function,
@@ -144,9 +148,12 @@ impl<'a> SoftMask<'a> {
             state,
             self.0.nesting_depth,
         );
-        self.0
-            .group
-            .draw(&self.0.parent_resources, &mut ctx, device);
+        self.0.group.draw(
+            &self.0.parent_resources,
+            &mut ctx,
+            device,
+            Some(self.0.group_contents.as_ref()),
+        );
     }
 
     /// Return the underlying mask type.

@@ -9,7 +9,7 @@ use crate::interpret::state::ActiveTransferFunction;
 use crate::{BlendMode, CacheKey, Image, ImageDrawProps, RasterImage, StencilImage};
 use hayro_syntax::object::dict::keys::*;
 use hayro_syntax::object::{Name, Object, Stream};
-use kurbo::Affine;
+use kurbo::{Affine, Rect};
 
 #[derive(Clone)]
 pub(crate) struct ImageXObject<'a> {
@@ -22,6 +22,7 @@ pub(crate) struct ImageXObject<'a> {
     pub(crate) stream: Stream<'a>,
     pub(crate) transfer_function: Option<ActiveTransferFunction>,
     pub(crate) warning_sink: WarningSinkFn,
+    cacheable_raster: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -82,6 +83,7 @@ impl<'a> ImageXObject<'a> {
             kind = ImageKind::StencilMask;
         }
 
+        let mut cacheable_raster = transfer_function.is_none();
         let image_cs = if kind.is_mask() {
             Some(ColorSpace::device_gray())
         } else {
@@ -89,9 +91,10 @@ impl<'a> ImageXObject<'a> {
                 .get::<Object<'_>>(CS)
                 .or_else(|| dict.get::<Object<'_>>(COLORSPACE));
 
-            cs_obj
-                .clone()
-                .and_then(|c| ColorSpace::new(c, cache))
+            let direct_color_space = cs_obj.clone().and_then(|c| ColorSpace::new(c, cache));
+            // A named space resolved from the caller's resources can vary between draws.
+            cacheable_raster &= cs_obj.is_none() || direct_color_space.is_some();
+            direct_color_space
                 // Against the spec, some producers name color spaces in image XObjects (#1311).
                 .or_else(|| {
                     cs_obj
@@ -122,11 +125,19 @@ impl<'a> ImageXObject<'a> {
             interpolate,
             stream: stream.clone(),
             kind,
+            cacheable_raster,
         })
     }
 
     pub(crate) fn draw<'b>(&self, context: &mut Context<'b>, device: &mut impl Device<'b>) {
-        if !context.ocg_state.is_visible() {
+        if !context.ocg_state.is_visible()
+            || (device.can_cull_xobjects()
+                && context.misses_clip(
+                    context
+                        .ctm()
+                        .transform_rect_bbox(Rect::new(0.0, 0.0, 1.0, 1.0)),
+                ))
+        {
             return;
         }
 
@@ -227,6 +238,10 @@ impl<'a> ImageXObject<'a> {
 
     pub(crate) fn stream(&self) -> &Stream<'a> {
         &self.stream
+    }
+
+    pub(crate) fn raster_cache_key(&self) -> Option<u128> {
+        self.cacheable_raster.then(|| self.cache_key())
     }
 
     fn has_mask(&self) -> bool {

@@ -53,7 +53,7 @@ impl<'a> XObject<'a> {
         device: &mut impl Device<'a>,
     ) {
         match self {
-            Self::FormXObject(form) => form.draw(resources, context, device),
+            Self::FormXObject(form) => form.draw(resources, context, device, None),
             Self::ImageXObject(image) => image.draw(context, device),
         }
     }

@@ -68,6 +68,12 @@ impl CacheKey for StencilImage<'_, '_> {
 pub struct RasterImage<'a>(pub(crate) ImageXObject<'a>);
 
 impl RasterImage<'_> {
+    /// An image key when the decoded samples are independent of caller state.
+    #[doc(hidden)]
+    pub fn raster_cache_key(&self) -> Option<u128> {
+        self.0.raster_cache_key()
+    }
+
     /// Run `func` with the decoded RGB and alpha data, optionally hinting at the desired resolution.
     pub fn with_rgba(
         &self,

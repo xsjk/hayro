@@ -77,6 +77,7 @@ pub(crate) struct GlobalState {
     glyph_cache: Rc<RefCell<GlyphCache>>,
     hinting_cache: HintingCache,
     scaler: Scaler,
+    prepared_images: RefCell<image::PreparedImages>,
     force_image_interpolation: bool,
     aliasing_threshold: Option<u8>,
     hinting: bool,
@@ -91,6 +92,7 @@ impl GlobalState {
             glyph_cache: cache.glyph_cache.clone(),
             hinting_cache: cache.hinting_cache.clone(),
             scaler: Scaler::new(image::RESAMPLING_FUNCTION),
+            prepared_images: RefCell::default(),
             force_image_interpolation: settings.force_image_interpolation,
             aliasing_threshold: settings.aliasing_threshold,
             hinting: settings.hinting,
@@ -146,6 +148,10 @@ impl<'r> Renderer<'r> {
 }
 
 impl<'a, 'r> Device<'a> for Renderer<'r> {
+    fn can_cull_xobjects(&self) -> bool {
+        true
+    }
+
     fn draw_image(&mut self, image: hayro_interpret::Image<'a, '_>, props: ImageDrawProps<'a>) {
         Self::draw_pdf_image(self, image, props);
     }

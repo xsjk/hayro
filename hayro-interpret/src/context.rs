@@ -1,4 +1,4 @@
-use crate::cache::{Cache, CacheKey};
+use crate::cache::{Cache, CacheKey, FormCache, FormContents};
 use crate::color::{Color, ColorSpace};
 use crate::convert::convert_transform;
 use crate::font::{FontCache, PositionedGlyph, StandardFont};
@@ -15,10 +15,14 @@ use crate::{
 use hayro_syntax::content::ops::Transform;
 use hayro_syntax::object::Dict;
 use hayro_syntax::object::Name;
+use hayro_syntax::object::Stream;
+use hayro_syntax::object::dict::keys::FILTER;
 use hayro_syntax::page::Resources;
 use hayro_syntax::xref::XRef;
 use kurbo::{Affine, BezPath, PathEl, Point, Rect, Shape};
 use smallvec::smallvec;
+use std::cell::RefCell;
+use std::rc::Rc;
 
 pub(crate) const MAX_NESTED_INTERPRETATION_DEPTH: u32 = 50;
 
@@ -29,6 +33,7 @@ pub(crate) const MAX_NESTED_INTERPRETATION_DEPTH: u32 = 50;
 pub struct InterpreterCache<'a> {
     pub(crate) font_cache: FontCache<'a>,
     pub(crate) object_cache: Cache,
+    form_cache: Option<Rc<RefCell<FormCache<'a>>>>,
 }
 
 impl<'a> Default for InterpreterCache<'a> {
@@ -43,6 +48,7 @@ impl<'a> InterpreterCache<'a> {
         Self {
             font_cache: FontCache::new(),
             object_cache: Cache::new(),
+            form_cache: None,
         }
     }
 }
@@ -75,7 +81,9 @@ impl<'a> Context<'a> {
     ) -> Self {
         let state = State::new(initial_transform);
 
-        Self::new_with(initial_transform, bbox, cache, xref, settings, state, 0)
+        let mut context = Self::new_with(initial_transform, bbox, cache, xref, settings, state, 0);
+        context.interpreter_cache.form_cache = Some(Rc::default());
+        context
     }
 
     pub(crate) fn new_with(
@@ -111,6 +119,13 @@ impl<'a> Context<'a> {
         }
     }
 
+    pub(crate) fn decode_form(&self, stream: &Stream<'a>) -> Option<FormContents<'a>> {
+        match &self.interpreter_cache.form_cache {
+            Some(cache) if stream.dict().contains_key(FILTER) => cache.borrow_mut().decode(stream),
+            _ => FormContents::decode(stream),
+        }
+    }
+
     pub(crate) fn save_state(&mut self) {
         self.stack.save();
     }
@@ -120,6 +135,11 @@ impl<'a> Context<'a> {
             .last()
             .copied()
             .unwrap_or_else(|| Rect::new(0.0, 0.0, 1.0, 1.0))
+    }
+
+    pub(crate) fn misses_clip(&self, bounds: Rect) -> bool {
+        let clip = self.bbox();
+        clip.width() == 0.0 || clip.height() == 0.0 || !clip.inflate(1.0, 1.0).overlaps(bounds)
     }
 
     fn push_bbox(&mut self, bbox: Rect) {

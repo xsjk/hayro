@@ -158,7 +158,7 @@ fn interpret_annotation<'a>(
         context.pre_concat_affine(affine);
         context.push_root_transform();
 
-        apx.draw(resources, context, device);
+        apx.draw(resources, context, device, None);
         context.pop_root_transform();
         context.restore_state(device);
     } else if annot.get::<Dict<'_>>(AP).is_some() {

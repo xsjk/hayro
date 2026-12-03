@@ -151,11 +151,58 @@ impl ToRgb for ICCProfile {
 
     fn convert_in_place(&self, input: &mut [u8]) -> Option<()> {
         if !self.is_srgb() {
-            self.transform_in_place_u8()?.transform(input).ok()?;
+            let transform = self.transform_in_place_u8()?;
+            if !convert_rgb_runs(input, |colors| transform.transform(colors).ok())? {
+                transform.transform(input).ok()?;
+            }
         }
 
         Some(())
     }
+}
+
+/// Apply the same pointwise transform once per run of identical RGB samples.
+fn convert_rgb_runs(
+    input: &mut [u8],
+    convert: impl FnOnce(&mut [u8]) -> Option<()>,
+) -> Option<bool> {
+    let (pixels, remainder) = input.as_chunks_mut::<3>();
+    if pixels.len() < 4096 || !remainder.is_empty() {
+        return Some(false);
+    }
+
+    let step = pixels.len() / 128;
+    let equal = (1..pixels.len())
+        .step_by(step)
+        .filter(|&index| pixels[index] == pixels[index - 1])
+        .count();
+    if equal * 4 < (pixels.len() - 1).div_ceil(step) * 3 {
+        return Some(false);
+    }
+
+    let mut ends = Vec::new();
+    let mut colors = Vec::new();
+    let mut color = pixels[0];
+    for (index, &pixel) in pixels.iter().enumerate().skip(1) {
+        if pixel != color {
+            if ends.len() >= pixels.len() / 4 {
+                return Some(false);
+            }
+            ends.push(index);
+            colors.extend(color);
+            color = pixel;
+        }
+    }
+    ends.push(pixels.len());
+    colors.extend(color);
+
+    convert(&mut colors)?;
+    let mut start = 0;
+    for (end, &converted) in ends.into_iter().zip(colors.as_chunks::<3>().0) {
+        pixels[start..end].fill(converted);
+        start = end;
+    }
+    Some(true)
 }
 
 impl ToLuma for ICCProfile {

@@ -4,8 +4,13 @@ use hayro_syntax::page::Resources;
 use kurbo::{Affine, Rect};
 use rustc_hash::FxHashMap;
 use std::any::Any;
+use std::borrow::Cow;
 use std::collections::hash_map::Entry;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
+
+const MAX_FORM_CACHE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_FORM_CACHE_ENTRIES: usize = 256;
 
 type CacheMap = FxHashMap<u128, Option<Box<dyn Any + Send + Sync>>>;
 #[derive(Clone)]
@@ -47,6 +52,56 @@ impl Cache {
                 val
             }
         }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) enum FormContents<'a> {
+    Borrowed(&'a [u8]),
+    Owned(Rc<Vec<u8>>),
+}
+
+impl<'a> FormContents<'a> {
+    pub(crate) fn decode(stream: &Stream<'a>) -> Option<Self> {
+        Some(match stream.decoded_data().ok()? {
+            Cow::Borrowed(bytes) => Self::Borrowed(bytes),
+            Cow::Owned(bytes) => Self::Owned(Rc::new(bytes)),
+        })
+    }
+}
+
+impl AsRef<[u8]> for FormContents<'_> {
+    fn as_ref(&self) -> &[u8] {
+        match self {
+            Self::Borrowed(bytes) => bytes,
+            Self::Owned(bytes) => bytes,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct FormCache<'a> {
+    entries: FxHashMap<u128, Option<FormContents<'a>>>,
+    bytes: usize,
+}
+
+impl<'a> FormCache<'a> {
+    pub(crate) fn decode(&mut self, stream: &Stream<'a>) -> Option<FormContents<'a>> {
+        let key = stream.cache_key();
+        if let Some(contents) = self.entries.get(&key) {
+            return contents.clone();
+        }
+
+        let contents = FormContents::decode(stream);
+        let bytes = match &contents {
+            Some(FormContents::Owned(bytes)) => bytes.capacity(),
+            _ => 0,
+        };
+        if self.entries.len() < MAX_FORM_CACHE_ENTRIES && bytes <= MAX_FORM_CACHE_BYTES - self.bytes {
+            self.entries.insert(key, contents.clone());
+            self.bytes += bytes;
+        }
+        contents
     }
 }
 

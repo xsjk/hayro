@@ -36,6 +36,10 @@ pub trait Device<'a> {
     );
     /// Draw an image.
     fn draw_image(&mut self, image: Image<'a, '_>, props: ImageDrawProps<'a>);
+    /// Whether XObjects may be culled using the interpreter's clip bounds.
+    fn can_cull_xobjects(&self) -> bool {
+        false
+    }
     /// Pop the last clip path or clip rectangle from the clip stack.
     fn pop_clip(&mut self);
     /// Pop the last transparency group from the blend stack.

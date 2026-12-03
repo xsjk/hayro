@@ -6,12 +6,44 @@ use kurbo::{Affine, Rect};
 use pic_scale::{
     ImageSize, ImageStore, ImageStoreMut, PicScaleError, Resampling, ResamplingFunction, Scaler,
 };
+use rustc_hash::FxHashMap;
 use std::sync::Arc;
 use vello_cpu::peniko::{Compose, Fill, ImageQuality, ImageSampler, Mix};
 use vello_cpu::{Image, ImageSource, Mask, PixelMetadata, Pixmap, peniko};
 
 // Hermite has no negative weights, so resampled premultiplied color never exceeds alpha.
 pub(super) const RESAMPLING_FUNCTION: ResamplingFunction = ResamplingFunction::Hermite;
+
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+struct ImageKey {
+    source: u128,
+    x_scale: u64,
+    y_scale: u64,
+}
+
+#[derive(Clone)]
+struct PreparedImage {
+    pixmap: Arc<Pixmap>,
+    quality: ImageQuality,
+    decode_scale: Affine,
+    resize_scale: Affine,
+}
+
+#[derive(Default)]
+pub(crate) struct PreparedImages {
+    entries: FxHashMap<ImageKey, PreparedImage>,
+    bytes: usize,
+}
+
+impl PreparedImages {
+    fn insert(&mut self, key: ImageKey, image: PreparedImage) {
+        let bytes = u64::from(image.pixmap.width()) * u64::from(image.pixmap.height()) * 4;
+        if self.bytes as u64 + bytes <= 64 * 1024 * 1024 {
+            self.entries.insert(key, image);
+            self.bytes += bytes as usize;
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 enum ImagePixelFormat {
@@ -111,7 +143,15 @@ impl Renderer<'_> {
     }
 
     fn draw_image(&mut self, image_data: impl Into<RenderImageData>, alpha_data: Option<LumaData>) {
-        let image_data = image_data.into();
+        self.draw_image_cached(image_data.into(), alpha_data, None);
+    }
+
+    fn draw_image_cached(
+        &mut self,
+        image_data: RenderImageData,
+        alpha_data: Option<LumaData>,
+        cache: Option<(ImageKey, Affine)>,
+    ) {
         let cur_transform = *self.ctx.transform();
         let mut additional_transform = Affine::IDENTITY;
 
@@ -377,7 +417,7 @@ impl Renderer<'_> {
             rgba_data = padded_image;
         }
 
-        let pixmap = Pixmap::from_parts(
+        let pixmap = Arc::new(Pixmap::from_parts(
             rgba_data,
             img_width as u16,
             img_height as u16,
@@ -385,13 +425,21 @@ impl Renderer<'_> {
                 may_have_transparency,
                 ..Default::default()
             },
-        );
+        ));
 
-        self.draw_pixmap(
-            Arc::new(pixmap),
-            quality,
-            cur_transform * additional_transform,
-        );
+        if let Some((key, decode_scale)) = cache {
+            self.global.prepared_images.borrow_mut().insert(
+                key,
+                PreparedImage {
+                    pixmap: pixmap.clone(),
+                    quality,
+                    decode_scale,
+                    resize_scale: additional_transform,
+                },
+            );
+        }
+
+        self.draw_pixmap(pixmap, quality, cur_transform * additional_transform);
     }
 
     fn draw_pixmap(&mut self, pixmap: Arc<Pixmap>, quality: ImageQuality, transform: Affine) {
@@ -428,8 +476,9 @@ impl Renderer<'_> {
         self.ctx.set_aliasing_threshold(Some(1));
 
         let (x, y) = x_y_advances(&transform);
-        let target_width = (x.length() * image.width() as f64).ceil() as u32;
-        let target_height = (y.length() * image.height() as f64).ceil() as u32;
+        let (x_scale, y_scale) = (x.length(), y.length());
+        let target_width = (x_scale * image.width() as f64).ceil() as u32;
+        let target_height = (y_scale * image.height() as f64).ceil() as u32;
 
         match image {
             hayro_interpret::Image::Stencil(s) => {
@@ -535,15 +584,43 @@ impl Renderer<'_> {
                 );
             }
             hayro_interpret::Image::Raster(r) => {
-                r.with_rgba(
-                    |image, alpha| {
-                        let (sx, sy) = image.scale_factors();
-                        transform *= Affine::scale_non_uniform(sx as f64, sy as f64);
-                        self.ctx.set_transform(transform);
-                        self.draw_image(image, alpha);
-                    },
-                    Some((target_width, target_height)),
-                );
+                let key = (!self.in_type3_glyph)
+                    .then(|| r.raster_cache_key())
+                    .flatten()
+                    .map(|source| ImageKey {
+                        source,
+                        x_scale: x_scale.to_bits(),
+                        y_scale: y_scale.to_bits(),
+                    });
+                let cached = key.and_then(|key| {
+                    self.global
+                        .prepared_images
+                        .borrow()
+                        .entries
+                        .get(&key)
+                        .cloned()
+                });
+                if let Some(image) = cached {
+                    self.draw_pixmap(
+                        image.pixmap,
+                        image.quality,
+                        (transform * image.decode_scale) * image.resize_scale,
+                    );
+                } else {
+                    r.with_rgba(
+                        |image, alpha| {
+                            let (sx, sy) = image.scale_factors();
+                            let decode_scale = Affine::scale_non_uniform(sx as f64, sy as f64);
+                            self.ctx.set_transform(transform * decode_scale);
+                            self.draw_image_cached(
+                                image.into(),
+                                alpha,
+                                key.map(|key| (key, decode_scale)),
+                            );
+                        },
+                        Some((target_width, target_height)),
+                    );
+                }
             }
         }
 
