@@ -77,7 +77,7 @@ pub(crate) struct GlobalState {
     glyph_cache: Rc<RefCell<GlyphCache>>,
     hinting_cache: HintingCache,
     scaler: Scaler,
-    prepared_images: RefCell<image::PreparedImages>,
+    images: Rc<RefCell<image::ImageCache>>,
     force_image_interpolation: bool,
     aliasing_threshold: Option<u8>,
     hinting: bool,
@@ -86,13 +86,14 @@ pub(crate) struct GlobalState {
 
 impl GlobalState {
     pub(crate) fn new(cache: &RenderCache<'_>, settings: &RenderSettings) -> Self {
+        cache.images.borrow_mut().begin_render();
         Self {
             level: Level::new(),
             outline_cache: cache.outline_cache.clone(),
             glyph_cache: cache.glyph_cache.clone(),
             hinting_cache: cache.hinting_cache.clone(),
             scaler: Scaler::new(image::RESAMPLING_FUNCTION),
-            prepared_images: RefCell::default(),
+            images: cache.images.clone(),
             force_image_interpolation: settings.force_image_interpolation,
             aliasing_threshold: settings.aliasing_threshold,
             hinting: settings.hinting,
@@ -209,17 +210,13 @@ pub struct RenderCache<'a> {
     pub(crate) outline_cache: Rc<RefCell<OutlineCache>>,
     pub(crate) glyph_cache: Rc<RefCell<GlyphCache>>,
     pub(crate) hinting_cache: HintingCache,
+    images: Rc<RefCell<image::ImageCache>>,
 }
 
 impl<'a> RenderCache<'a> {
     /// Create a new render cache.
     pub fn new() -> Self {
-        Self {
-            interpreter_cache: InterpreterCache::new(),
-            outline_cache: Rc::new(RefCell::new(FxHashMap::default())),
-            glyph_cache: Rc::new(RefCell::new(GlyphCache::default())),
-            hinting_cache: HintingCache::new(),
-        }
+        Self::default()
     }
 }
 

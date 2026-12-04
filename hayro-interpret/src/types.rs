@@ -74,6 +74,12 @@ impl RasterImage<'_> {
         self.0.raster_cache_key()
     }
 
+    /// Whether the decoded samples are independent of the requested resolution.
+    #[doc(hidden)]
+    pub fn has_fixed_decode_size(&self) -> bool {
+        self.0.has_fixed_decode_size()
+    }
+
     /// Run `func` with the decoded RGB and alpha data, optionally hinting at the desired resolution.
     pub fn with_rgba(
         &self,

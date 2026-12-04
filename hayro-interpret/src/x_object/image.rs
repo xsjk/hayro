@@ -7,6 +7,7 @@ use crate::context::Context;
 use crate::device::Device;
 use crate::interpret::state::ActiveTransferFunction;
 use crate::{BlendMode, CacheKey, Image, ImageDrawProps, RasterImage, StencilImage};
+use hayro_syntax::Filter;
 use hayro_syntax::object::dict::keys::*;
 use hayro_syntax::object::{Name, Object, Stream};
 use kurbo::{Affine, Rect};
@@ -238,6 +239,15 @@ impl<'a> ImageXObject<'a> {
 
     pub(crate) fn stream(&self) -> &Stream<'a> {
         &self.stream
+    }
+
+    pub(crate) fn has_fixed_decode_size(&self) -> bool {
+        let dict = self.stream.dict();
+        !self.stream.filters().contains(&Filter::JpxDecode)
+            && dict
+                .get::<Stream<'_>>(SMASK)
+                .or_else(|| dict.get::<Stream<'_>>(MASK))
+                .is_none_or(|mask| !mask.filters().contains(&Filter::JpxDecode))
     }
 
     pub(crate) fn raster_cache_key(&self) -> Option<u128> {

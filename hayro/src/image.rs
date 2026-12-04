@@ -7,6 +7,9 @@ use pic_scale::{
     ImageSize, ImageStore, ImageStoreMut, PicScaleError, Resampling, ResamplingFunction, Scaler,
 };
 use rustc_hash::FxHashMap;
+use std::borrow::Cow;
+use std::collections::VecDeque;
+use std::rc::Rc;
 use std::sync::Arc;
 use vello_cpu::peniko::{Compose, Fill, ImageQuality, ImageSampler, Mix};
 use vello_cpu::{Image, ImageSource, Mask, PixelMetadata, Pixmap, peniko};
@@ -19,6 +22,7 @@ struct ImageKey {
     source: u128,
     x_scale: u64,
     y_scale: u64,
+    force_interpolation: bool,
 }
 
 #[derive(Clone)]
@@ -29,19 +33,152 @@ struct PreparedImage {
     resize_scale: Affine,
 }
 
-#[derive(Default)]
-pub(crate) struct PreparedImages {
-    entries: FxHashMap<ImageKey, PreparedImage>,
-    bytes: usize,
+impl PreparedImage {
+    fn bytes(&self) -> u64 {
+        u64::from(self.pixmap.width()) * u64::from(self.pixmap.height()) * 4
+    }
 }
 
-impl PreparedImages {
-    fn insert(&mut self, key: ImageKey, image: PreparedImage) {
-        let bytes = u64::from(image.pixmap.width()) * u64::from(image.pixmap.height()) * 4;
-        if self.bytes as u64 + bytes <= 64 * 1024 * 1024 {
-            self.entries.insert(key, image);
-            self.bytes += bytes as usize;
+const IMAGE_CACHE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_CACHED_IMAGES: usize = 256;
+
+struct RasterSamples {
+    image: ImageData,
+    alpha: Option<LumaData>,
+    premultiplied: bool,
+}
+
+impl RasterSamples {
+    fn premultiply(&mut self, level: Level) {
+        let Some(alpha) = &self.alpha else {
+            return;
+        };
+        self.premultiplied = match &mut self.image {
+            ImageData::Rgb(rgb)
+                if (rgb.width, rgb.height, rgb.interpolate)
+                    == (alpha.width, alpha.height, alpha.interpolate) =>
+            {
+                premultiply_with_alpha::<3>(level, &mut rgb.data, &alpha.data);
+                true
+            }
+            ImageData::Luma(luma)
+                if (luma.width, luma.height, luma.interpolate)
+                    == (alpha.width, alpha.height, alpha.interpolate) =>
+            {
+                premultiply_with_alpha::<1>(level, &mut luma.data, &alpha.data);
+                true
+            }
+            _ => false,
+        };
+    }
+}
+
+struct CachedSamples {
+    data: Rc<RasterSamples>,
+    bytes: usize,
+    last_render: u64,
+}
+
+#[derive(Default)]
+pub(crate) struct ImageCache {
+    decoded: FxHashMap<u128, CachedSamples>,
+    decoded_bytes: usize,
+    prepared: VecDeque<(ImageKey, PreparedImage)>,
+    prepared_bytes: usize,
+    render: u64,
+}
+
+impl ImageCache {
+    pub(crate) fn begin_render(&mut self) {
+        self.render = self.render.saturating_add(1);
+    }
+
+    fn prepared(&mut self, key: ImageKey) -> Option<PreparedImage> {
+        let index = self.prepared.iter().position(|(id, _)| *id == key)?;
+        let entry = self.prepared.remove(index).unwrap();
+        let image = entry.1.clone();
+        self.prepared.push_back(entry);
+        Some(image)
+    }
+
+    fn insert_prepared(&mut self, key: ImageKey, image: PreparedImage) {
+        let budget = IMAGE_CACHE_BYTES - self.decoded_bytes;
+        if image.bytes() > budget as u64 {
+            return;
         }
+        let bytes = image.bytes() as usize;
+        self.trim_prepared(budget - bytes);
+        self.prepared.push_back((key, image));
+        self.prepared_bytes += bytes;
+    }
+
+    fn trim_prepared(&mut self, limit: usize) {
+        while self.prepared_bytes > limit || self.prepared.len() >= MAX_CACHED_IMAGES {
+            let (_, image) = self.prepared.pop_front().unwrap();
+            self.prepared_bytes -= image.bytes() as usize;
+        }
+    }
+
+    fn decoded(&mut self, key: u128) -> Option<Rc<RasterSamples>> {
+        let entry = self.decoded.get_mut(&key)?;
+        entry.last_render = self.render;
+        Some(entry.data.clone())
+    }
+
+    fn insert_decoded(
+        &mut self,
+        key: u128,
+        mut samples: RasterSamples,
+        level: Level,
+    ) -> Rc<RasterSamples> {
+        let color = match &mut samples.image {
+            ImageData::Rgb(rgb) => &mut rgb.data,
+            ImageData::Luma(luma) => &mut luma.data,
+        };
+        let bytes = color.len() + samples.alpha.as_ref().map_or(0, |alpha| alpha.data.len());
+        if bytes > IMAGE_CACHE_BYTES {
+            return Rc::new(samples);
+        }
+
+        if bytes > IMAGE_CACHE_BYTES - self.decoded_bytes || self.decoded.len() >= MAX_CACHED_IMAGES
+        {
+            // Protect the previous render's working set from cyclic eviction.
+            self.decoded.retain(|_, entry| {
+                let keep = entry.last_render >= self.render.saturating_sub(1);
+                if !keep {
+                    self.decoded_bytes -= entry.bytes;
+                }
+                keep
+            });
+        }
+        if bytes > IMAGE_CACHE_BYTES - self.decoded_bytes || self.decoded.len() >= MAX_CACHED_IMAGES
+        {
+            return Rc::new(samples);
+        }
+
+        color.shrink_to_fit();
+        let mut bytes = color.capacity();
+        if let Some(alpha) = samples.alpha.as_mut() {
+            alpha.data.shrink_to_fit();
+            bytes += alpha.data.capacity();
+        }
+
+        if bytes <= IMAGE_CACHE_BYTES - self.decoded_bytes {
+            self.trim_prepared(IMAGE_CACHE_BYTES - self.decoded_bytes - bytes);
+            samples.premultiply(level);
+            let data = Rc::new(samples);
+            self.decoded.insert(
+                key,
+                CachedSamples {
+                    data: data.clone(),
+                    bytes,
+                    last_render: self.render,
+                },
+            );
+            self.decoded_bytes += bytes;
+            return data;
+        }
+        Rc::new(samples)
     }
 }
 
@@ -59,14 +196,14 @@ struct SolidColorImage {
     interpolate: bool,
 }
 
-enum RenderImageData {
-    Rgb(RgbData),
-    Luma(LumaData),
+enum RenderImageData<'a> {
+    Rgb(&'a RgbData),
+    Luma(&'a LumaData),
     Solid(SolidColorImage),
 }
 
-impl From<ImageData> for RenderImageData {
-    fn from(value: ImageData) -> Self {
+impl<'a> From<&'a ImageData> for RenderImageData<'a> {
+    fn from(value: &'a ImageData) -> Self {
         match value {
             ImageData::Rgb(rgb) => Self::Rgb(rgb),
             ImageData::Luma(luma) => Self::Luma(luma),
@@ -74,13 +211,7 @@ impl From<ImageData> for RenderImageData {
     }
 }
 
-impl From<RgbData> for RenderImageData {
-    fn from(value: RgbData) -> Self {
-        Self::Rgb(value)
-    }
-}
-
-impl RenderImageData {
+impl RenderImageData<'_> {
     fn width(&self) -> u32 {
         match self {
             Self::Rgb(d) => d.width,
@@ -107,7 +238,11 @@ impl RenderImageData {
 }
 
 impl Renderer<'_> {
-    fn draw_image_with_alpha_mask(&mut self, image_data: RenderImageData, alpha_data: LumaData) {
+    fn draw_image_with_alpha_mask(
+        &mut self,
+        image_data: RenderImageData<'_>,
+        alpha_data: &LumaData,
+    ) {
         let img_width = image_data.width();
         let img_height = image_data.height();
         let image_transform = *self.ctx.transform();
@@ -142,14 +277,15 @@ impl Renderer<'_> {
         self.ctx.set_transform(image_transform);
     }
 
-    fn draw_image(&mut self, image_data: impl Into<RenderImageData>, alpha_data: Option<LumaData>) {
-        self.draw_image_cached(image_data.into(), alpha_data, None);
+    fn draw_image(&mut self, image_data: RenderImageData<'_>, alpha_data: Option<&LumaData>) {
+        self.draw_image_cached(image_data, alpha_data, false, None);
     }
 
     fn draw_image_cached(
         &mut self,
-        image_data: RenderImageData,
-        alpha_data: Option<LumaData>,
+        image_data: RenderImageData<'_>,
+        alpha_data: Option<&LumaData>,
+        premultiplied: bool,
         cache: Option<(ImageKey, Affine)>,
     ) {
         let cur_transform = *self.ctx.transform();
@@ -197,19 +333,20 @@ impl Renderer<'_> {
             (img_width, img_height)
         };
 
-        let mut needs_premultiplication = has_alpha;
+        let mut needs_premultiplication = has_alpha && !premultiplied;
         let mut rgba_data = if matches!(&image_data, RenderImageData::Solid(_)) && has_alpha {
             let RenderImageData::Solid(solid) = image_data else {
                 unreachable!()
             };
             let alpha = alpha_data.unwrap();
 
+            let resized;
             let alpha_data = if !needs_resize {
-                alpha.data
+                &alpha.data
             } else {
-                let resized_alpha = resize_image_data(
+                resized = resize_image_data(
                     &self.global.scaler,
-                    alpha.data,
+                    &alpha.data,
                     img_width,
                     img_height,
                     new_width,
@@ -222,7 +359,7 @@ impl Renderer<'_> {
                 );
                 img_width = new_width;
                 img_height = new_height;
-                resized_alpha
+                &resized
             };
 
             let [r, g, b] = solid.color;
@@ -235,12 +372,13 @@ impl Renderer<'_> {
                 unreachable!()
             };
 
+            let resized;
             let luma_data = if !needs_resize {
-                luma.data
+                &luma.data
             } else {
-                let resized = resize_image_data(
+                resized = resize_image_data(
                     &self.global.scaler,
-                    luma.data,
+                    &luma.data,
                     img_width,
                     img_height,
                     new_width,
@@ -253,11 +391,11 @@ impl Renderer<'_> {
                 );
                 img_width = new_width;
                 img_height = new_height;
-                resized
+                &resized
             };
 
             let mut out = vec![0; luma_data.len() * 4];
-            for (out, g) in out.as_chunks_mut::<4>().0.iter_mut().zip(&luma_data) {
+            for (out, g) in out.as_chunks_mut::<4>().0.iter_mut().zip(luma_data) {
                 *out = [*g, *g, *g, 255];
             }
             out
@@ -277,8 +415,9 @@ impl Renderer<'_> {
                 let resized = downscale_with_alpha::<1>(
                     self.global.level,
                     &self.global.scaler,
-                    luma.data,
-                    alpha.data,
+                    &luma.data,
+                    &alpha.data,
+                    premultiplied,
                     img_width,
                     img_height,
                     new_width,
@@ -303,8 +442,9 @@ impl Renderer<'_> {
                 downscale_with_alpha::<3>(
                     self.global.level,
                     &self.global.scaler,
-                    rgb.data,
-                    alpha.data,
+                    &rgb.data,
+                    &alpha.data,
+                    premultiplied,
                     img_width,
                     img_height,
                     new_width,
@@ -313,7 +453,7 @@ impl Renderer<'_> {
             } else {
                 let resized = resize_image_data(
                     &self.global.scaler,
-                    rgb.data,
+                    &rgb.data,
                     img_width,
                     img_height,
                     new_width,
@@ -335,24 +475,23 @@ impl Renderer<'_> {
             img_height = new_height;
             resized
         } else {
-            let (rgb_data, alpha_data) = match image_data {
-                RenderImageData::Rgb(rgb) => (rgb.data, alpha_data.map(|a| a.data)),
+            let rgb_data = match image_data {
+                RenderImageData::Rgb(rgb) => Cow::Borrowed(rgb.data.as_slice()),
                 RenderImageData::Luma(luma) => {
                     let mut rgb = vec![0; luma.data.len() * 3];
                     for (rgb, g) in rgb.as_chunks_mut::<3>().0.iter_mut().zip(&luma.data) {
                         *rgb = [*g, *g, *g];
                     }
-                    (rgb, alpha_data.map(|a| a.data))
+                    Cow::Owned(rgb)
                 }
-                RenderImageData::Solid(solid) => {
-                    let rgb = solid
+                RenderImageData::Solid(solid) => Cow::Owned(
+                    solid
                         .color
-                        .repeat(solid.width as usize * solid.height as usize);
-                    (rgb, alpha_data.map(|a| a.data))
-                }
+                        .repeat(solid.width as usize * solid.height as usize),
+                ),
             };
 
-            let mut rgba_data = match alpha_data {
+            let mut rgba_data = match alpha_data.map(|alpha| alpha.data.as_slice()) {
                 None => rgb_data
                     .as_chunks::<3>()
                     .0
@@ -364,19 +503,20 @@ impl Renderer<'_> {
                     .0
                     .iter()
                     .zip(alpha)
-                    .flat_map(|(rgb, a)| [rgb[0], rgb[1], rgb[2], a])
+                    .flat_map(|(rgb, a)| [rgb[0], rgb[1], rgb[2], *a])
                     .collect::<Vec<_>>(),
             };
 
             if !needs_resize {
                 rgba_data
             } else {
-                premultiply_rgba(self.global.level, &mut rgba_data);
-
-                needs_premultiplication = false;
+                if needs_premultiplication {
+                    premultiply_rgba(self.global.level, &mut rgba_data);
+                    needs_premultiplication = false;
+                }
                 let resized = resize_image_data(
                     &self.global.scaler,
-                    rgba_data,
+                    &rgba_data,
                     img_width,
                     img_height,
                     new_width,
@@ -428,7 +568,7 @@ impl Renderer<'_> {
         ));
 
         if let Some((key, decode_scale)) = cache {
-            self.global.prepared_images.borrow_mut().insert(
+            self.global.images.borrow_mut().insert_prepared(
                 key,
                 PreparedImage {
                     pixmap: pixmap.clone(),
@@ -458,6 +598,18 @@ impl Renderer<'_> {
         self.ctx.set_paint(image);
         self.ctx
             .fill_rect(&Rect::new(0.0, 0.0, width as f64, height as f64));
+    }
+
+    fn draw_samples(&mut self, samples: &RasterSamples, transform: Affine, key: Option<ImageKey>) {
+        let (sx, sy) = samples.image.scale_factors();
+        let decode_scale = Affine::scale_non_uniform(sx as f64, sy as f64);
+        self.ctx.set_transform(transform * decode_scale);
+        self.draw_image_cached(
+            (&samples.image).into(),
+            samples.alpha.as_ref(),
+            samples.premultiplied,
+            key.map(|key| (key, decode_scale)),
+        );
     }
 
     pub(super) fn draw_pdf_image<'a>(
@@ -517,7 +669,7 @@ impl Renderer<'_> {
                                         height: stencil.height,
                                         interpolate: stencil.interpolate,
                                     }),
-                                    Some(stencil),
+                                    Some(&stencil),
                                 );
 
                                 if push_layer {
@@ -535,7 +687,7 @@ impl Renderer<'_> {
                                     stencil.height as f64,
                                 );
                                 let mask_pix = {
-                                    let rgb_bytes = ImageData::Rgb(RgbData {
+                                    let rgb_bytes = RgbData {
                                         data: vec![
                                             255;
                                             stencil.width as usize
@@ -546,12 +698,15 @@ impl Renderer<'_> {
                                         height: stencil.height,
                                         interpolate: stencil.interpolate,
                                         scale_factors: stencil.scale_factors,
-                                    });
+                                    };
                                     let mut ctx = self.child_context(width, height);
                                     let mut sub_renderer = Renderer::new(&mut ctx, self.global);
                                     let mut sub_pix = Pixmap::new(width, height);
                                     sub_renderer.ctx.set_transform(transform);
-                                    sub_renderer.draw_image(rgb_bytes, Some(stencil));
+                                    sub_renderer.draw_image(
+                                        RenderImageData::Rgb(&rgb_bytes),
+                                        Some(&stencil),
+                                    );
                                     sub_renderer.ctx.flush();
                                     let mut resources = vello_cpu::Resources::default();
                                     sub_renderer.ctx.render(&mut sub_pix, &mut resources);
@@ -591,15 +746,9 @@ impl Renderer<'_> {
                         source,
                         x_scale: x_scale.to_bits(),
                         y_scale: y_scale.to_bits(),
+                        force_interpolation: self.global.force_image_interpolation,
                     });
-                let cached = key.and_then(|key| {
-                    self.global
-                        .prepared_images
-                        .borrow()
-                        .entries
-                        .get(&key)
-                        .cloned()
-                });
+                let cached = key.and_then(|key| self.global.images.borrow_mut().prepared(key));
                 if let Some(image) = cached {
                     self.draw_pixmap(
                         image.pixmap,
@@ -607,19 +756,35 @@ impl Renderer<'_> {
                         (transform * image.decode_scale) * image.resize_scale,
                     );
                 } else {
-                    r.with_rgba(
-                        |image, alpha| {
-                            let (sx, sy) = image.scale_factors();
-                            let decode_scale = Affine::scale_non_uniform(sx as f64, sy as f64);
-                            self.ctx.set_transform(transform * decode_scale);
-                            self.draw_image_cached(
-                                image.into(),
-                                alpha,
-                                key.map(|key| (key, decode_scale)),
-                            );
-                        },
-                        Some((target_width, target_height)),
-                    );
+                    let source = key
+                        .filter(|_| r.has_fixed_decode_size())
+                        .map(|key| key.source);
+                    let samples =
+                        source.and_then(|key| self.global.images.borrow_mut().decoded(key));
+                    if let Some(samples) = samples {
+                        self.draw_samples(&samples, transform, key);
+                    } else {
+                        r.with_rgba(
+                            |image, alpha| {
+                                let samples = RasterSamples {
+                                    image,
+                                    alpha,
+                                    premultiplied: false,
+                                };
+                                if let Some(source) = source {
+                                    let samples = self.global.images.borrow_mut().insert_decoded(
+                                        source,
+                                        samples,
+                                        self.global.level,
+                                    );
+                                    self.draw_samples(&samples, transform, key);
+                                } else {
+                                    self.draw_samples(&samples, transform, key);
+                                }
+                            },
+                            Some((target_width, target_height)),
+                        );
+                    }
                 }
             }
         }
@@ -648,7 +813,7 @@ impl<S: Simd> Splat4thExt for u8x32<S> {
 
 fn resize_image_data(
     scaler: &Scaler,
-    data: Vec<u8>,
+    data: &[u8],
     src_width: u32,
     src_height: u32,
     new_width: u32,
@@ -692,7 +857,7 @@ fn resize_image_data(
 
 fn resize_image_data_impl<const N: usize>(
     scaler: &Scaler,
-    data: Vec<u8>,
+    data: &[u8],
     src_width: u32,
     src_height: u32,
     new_width: u32,
@@ -702,7 +867,7 @@ fn resize_image_data_impl<const N: usize>(
     let source_size = ImageSize::new(src_width as usize, src_height as usize);
     let target_size = ImageSize::new(new_width as usize, new_height as usize);
     let src =
-        ImageStore::<u8, N>::from_slice(&data, src_width as usize, src_height as usize).unwrap();
+        ImageStore::<u8, N>::from_slice(data, src_width as usize, src_height as usize).unwrap();
     let mut out = vec![0; new_width as usize * new_height as usize * N];
     let mut dst =
         ImageStoreMut::<u8, N>::from_slice(&mut out, new_width as usize, new_height as usize)
@@ -715,14 +880,23 @@ fn resize_image_data_impl<const N: usize>(
 fn downscale_with_alpha<const N: usize>(
     level: Level,
     scaler: &Scaler,
-    mut color: Vec<u8>,
-    alpha: Vec<u8>,
+    color: &[u8],
+    alpha: &[u8],
+    premultiplied: bool,
     src_width: u32,
     src_height: u32,
     new_width: u32,
     new_height: u32,
 ) -> Vec<u8> {
-    premultiply_with_alpha::<N>(level, &mut color, &alpha);
+    let scaled;
+    let color = if premultiplied {
+        color
+    } else {
+        let mut owned = color.to_vec();
+        premultiply_with_alpha::<N>(level, &mut owned, alpha);
+        scaled = owned;
+        &scaled
+    };
 
     let color_format = if N == 1 {
         ImagePixelFormat::Luma
