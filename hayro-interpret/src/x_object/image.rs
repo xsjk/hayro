@@ -130,7 +130,12 @@ impl<'a> ImageXObject<'a> {
         })
     }
 
-    pub(crate) fn draw<'b>(&self, context: &mut Context<'b>, device: &mut impl Device<'b>) {
+    pub(crate) fn draw<'b, D: Device<'b>>(
+        &self,
+        context: &mut Context<'b>,
+        device: &mut D,
+        emit: impl FnOnce(&mut D, Image<'b, 'a>, ImageDrawProps<'b>),
+    ) {
         if !context.ocg_state.is_visible()
             || (device.can_cull_xobjects()
                 && context.misses_clip(
@@ -193,7 +198,8 @@ impl<'a> ImageXObject<'a> {
             Image::Raster(RasterImage(self.clone()))
         };
 
-        device.draw_image(
+        emit(
+            device,
             image,
             ImageDrawProps {
                 transform,

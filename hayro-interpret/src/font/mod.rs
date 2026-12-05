@@ -21,6 +21,7 @@ pub use hayro_font::{
 pub(crate) use hayro_font::{Font, FontCache, FontGlyph, UNITS_PER_EM};
 
 /// A glyph that can be drawn.
+#[derive(Clone)]
 pub enum Glyph<'a> {
     /// A glyph defined by an outline.
     Outline(OutlineGlyph),
@@ -47,6 +48,7 @@ impl Glyph<'_> {
 }
 
 /// A glyph and its position within a [`GlyphRun`].
+#[derive(Clone)]
 pub struct PositionedGlyph<'a> {
     pub(crate) glyph: Glyph<'a>,
     pub(crate) transform: Affine,

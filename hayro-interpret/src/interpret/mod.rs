@@ -106,10 +106,14 @@ pub fn interpret_page<'a>(
         interpret(page.typed_operations(), resources, context, device);
     }
 
-    if render_content.contains(RenderContent::ANNOTATIONS)
+    if device.wants_more_operations()
+        && render_content.contains(RenderContent::ANNOTATIONS)
         && let Some(annot_arr) = page.raw().get::<Array<'_>>(ANNOTS)
     {
         for annot in annot_arr.iter::<Dict<'_>>() {
+            if !device.wants_more_operations() {
+                break;
+            }
             interpret_annotation(&annot, resources, context, device);
         }
     }
@@ -189,7 +193,9 @@ pub fn interpret<'a>(
 
     context.save_state();
 
-    while let Some(op) = ops.next() {
+    while device.wants_more_operations()
+        && let Some(op) = ops.next()
+    {
         match op {
             TypedInstruction::SaveState(_) => context.save_state(),
             TypedInstruction::StrokeColorDeviceRgb(s) => {
@@ -606,7 +612,7 @@ pub fn interpret<'a>(
                     &cache,
                     transfer_function,
                 ) {
-                    x_object.draw(context, device);
+                    x_object.draw(context, device, Device::draw_image);
                 }
             }
             TypedInstruction::TextRise(t) => {

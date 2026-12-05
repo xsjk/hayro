@@ -54,7 +54,7 @@ impl<'a> XObject<'a> {
     ) {
         match self {
             Self::FormXObject(form) => form.draw(resources, context, device, None),
-            Self::ImageXObject(image) => image.draw(context, device),
+            Self::ImageXObject(image) => image.draw(context, device, Device::draw_referenced_image),
         }
     }
 }

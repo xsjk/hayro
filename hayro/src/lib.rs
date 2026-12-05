@@ -53,6 +53,7 @@ use std::rc::Rc;
 pub use hayro_interpret;
 pub use hayro_interpret::hayro_syntax;
 pub use kurbo;
+pub use page_renderer::PageRenderer;
 pub use vello_cpu;
 
 use vello_cpu::color::palette::css::{TRANSPARENT, WHITE};
@@ -65,6 +66,7 @@ mod glyph;
 mod glyph_cache;
 mod image;
 mod mask;
+mod page_renderer;
 mod paint;
 mod path;
 mod tiling;
@@ -321,6 +323,20 @@ pub fn render_into<'a>(
         page.xref(),
         interpreter_settings.clone(),
     );
+    render_target(page, cache, render_settings, ctx, transform, |device| {
+        interpret_page(page, &mut state, device);
+    });
+}
+
+fn render_target(
+    page: &Page<'_>,
+    cache: &RenderCache<'_>,
+    render_settings: &RenderSettings,
+    ctx: &mut RenderContext,
+    transform: Affine,
+    draw: impl FnOnce(&mut Renderer<'_>),
+) {
+    let target = Rect::new(0.0, 0.0, ctx.width() as f64, ctx.height() as f64);
     ctx.take_current_state();
     ctx.reset_mask();
     ctx.reset_filter_effect();
@@ -341,7 +357,7 @@ pub fn render_into<'a>(
         device.ctx.push_clip_rect(&crop_box);
     }
 
-    interpret_page(page, &mut state, &mut device);
+    draw(&mut device);
 
     if clip_crop_box {
         device.pop_clip();

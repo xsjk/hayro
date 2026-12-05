@@ -35,6 +35,7 @@ mod canvas;
 mod context;
 mod convert;
 mod device;
+mod display_list;
 mod function;
 mod function_shading;
 mod interpret;
@@ -54,6 +55,8 @@ pub mod util;
 pub use cache::CacheKey;
 pub use context::*;
 pub use device::*;
+#[doc(hidden)]
+pub use display_list::DisplayList;
 pub use function::{Function, TransferFunction};
 pub use hayro_cmap;
 pub use hayro_syntax;

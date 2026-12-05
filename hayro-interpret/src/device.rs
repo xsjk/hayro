@@ -1,14 +1,43 @@
+use crate::context::path_as_rect;
 use crate::font::GlyphRun;
+use crate::util::{Float32Ext, x_y_advances};
 use crate::x_object::soft_mask::SoftMask;
-use crate::{BlendMode, ClipPath, FillRule, Image};
+use crate::{BlendMode, ClipPath, FillRule, Image, StrokeProps};
 use crate::{DrawMode, DrawProps, ImageDrawProps};
 use hayro_syntax::object::Dict;
-use kurbo::{BezPath, Rect, Shape};
+use kurbo::{BezPath, Cap, Join, Rect, Shape};
 
 /// A trait for a device that can be used to process PDF drawing instructions.
 pub trait Device<'a> {
     /// Draw a path.
     fn draw_path(&mut self, path: &BezPath, props: DrawProps<'a>, draw_mode: &DrawMode);
+    /// Draw a fill, widening degenerate paths to one device pixel.
+    #[doc(hidden)]
+    fn draw_fill(&mut self, path: &BezPath, bounds: Rect, props: DrawProps<'a>, fill: FillRule) {
+        let (x_advance, y_advance) = x_y_advances(&props.transform);
+        if !((bounds.width() * x_advance.length()) as f32).is_nearly_zero()
+            && !((bounds.height() * y_advance.length()) as f32).is_nearly_zero()
+        {
+            if let Some(rect) = path_as_rect(path) {
+                self.draw_rect(&rect, props, &DrawMode::Fill(fill));
+            } else {
+                self.draw_path(path, props, &DrawMode::Fill(fill));
+            }
+        } else {
+            let mut line = BezPath::new();
+            line.move_to((bounds.x0, bounds.y0));
+            line.line_to((bounds.x1, bounds.y1));
+
+            let scale = x_advance.length().max(y_advance.length()) as f32;
+            let stroke = StrokeProps {
+                line_width: if scale > 0.0 { 1.0 / scale } else { 0.001 },
+                line_join: Join::Bevel,
+                line_cap: Cap::Butt,
+                ..Default::default()
+            };
+            self.draw_path(&line, props, &DrawMode::Stroke(stroke));
+        }
+    }
     /// Push a new clip path to the clip stack.
     fn push_clip_path(&mut self, clip_path: &ClipPath);
     /// Push a rectangular clip to the clip stack.
@@ -36,6 +65,16 @@ pub trait Device<'a> {
     );
     /// Draw an image.
     fn draw_image(&mut self, image: Image<'a, '_>, props: ImageDrawProps<'a>);
+    /// Draw an image backed by the PDF rather than by the current content stream.
+    #[doc(hidden)]
+    fn draw_referenced_image(&mut self, image: Image<'a, 'a>, props: ImageDrawProps<'a>) {
+        self.draw_image(image, props);
+    }
+    /// Whether to keep interpreting the current stream.
+    #[doc(hidden)]
+    fn wants_more_operations(&self) -> bool {
+        true
+    }
     /// Whether XObjects may be culled using the interpreter's clip bounds.
     fn can_cull_xobjects(&self) -> bool {
         false

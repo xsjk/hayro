@@ -24,6 +24,7 @@ impl CacheKey for ClipPath {
 }
 
 /// A stencil image.
+#[derive(Clone)]
 pub struct StencilImage<'a, 'b> {
     pub(crate) paint: Paint<'a>,
     pub(crate) image_xobject: ImageXObject<'b>,
@@ -65,6 +66,7 @@ impl CacheKey for StencilImage<'_, '_> {
 }
 
 /// A raster image.
+#[derive(Clone)]
 pub struct RasterImage<'a>(pub(crate) ImageXObject<'a>);
 
 impl RasterImage<'_> {
@@ -115,6 +117,7 @@ impl CacheKey for RasterImage<'_> {
 }
 
 /// A type of image.
+#[derive(Clone)]
 pub enum Image<'a, 'b> {
     /// A stencil image.
     Stencil(StencilImage<'a, 'b>),
