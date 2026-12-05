@@ -316,6 +316,17 @@ impl Renderer<'_> {
         let has_alpha = alpha_data.is_some();
         let mut may_have_transparency = has_alpha;
         let needs_resize = x_scale < 1.0 || y_scale < 1.0;
+        if !needs_resize
+            && !interpolate
+            && (!has_alpha || premultiplied)
+            && cache.is_some()
+            && let RenderImageData::Rgb(rgb) = &image_data
+            && u64::from(img_width) * u64::from(img_height) * 4
+                > (IMAGE_CACHE_BYTES - self.global.images.borrow().decoded_bytes) as u64
+            && self.draw_visible_rgb(rgb, alpha_data, cur_transform)
+        {
+            return;
+        }
         let (new_width, new_height) = if needs_resize {
             let w = (img_width as f32 * x_scale)
                 .ceil()
@@ -580,6 +591,79 @@ impl Renderer<'_> {
         }
 
         self.draw_pixmap(pixmap, quality, cur_transform * additional_transform);
+    }
+
+    fn draw_visible_rgb(
+        &mut self,
+        rgb: &RgbData,
+        alpha: Option<&LumaData>,
+        transform: Affine,
+    ) -> bool {
+        let [a, b, c, d, _, _] = transform.as_coeffs();
+        if !((b == 0.0 && c == 0.0) || (a == 0.0 && d == 0.0)) {
+            return false;
+        }
+        let target = Rect::new(
+            0.0,
+            0.0,
+            f64::from(self.ctx.width()),
+            f64::from(self.ctx.height()),
+        );
+        let visible = transform.inverse().transform_rect_bbox(target);
+        if !visible.is_finite() {
+            return false;
+        }
+        let source = Rect::new(0.0, 0.0, f64::from(rgb.width), f64::from(rgb.height));
+        let crop = visible.inflate(2.0, 2.0).expand().intersect(source);
+        if crop.area() <= 0.0
+            || crop.area() >= source.area() / 2.0
+            || crop.x1 > f64::from(u16::MAX)
+            || crop.y1 > f64::from(u16::MAX)
+        {
+            return false;
+        }
+
+        // Keep absolute sample coordinates so nearest-neighbor rounding stays the same.
+        let width = crop.x1 as u16;
+        let height = crop.y1 as u16;
+        let x = crop.x0 as usize;
+        let y = crop.y0 as usize;
+        let stride = rgb.width as usize;
+        let pixels = rgb.data.as_chunks::<3>().0;
+        let alpha = alpha.map(|value| value.data.as_slice());
+        if stride.checked_mul(rgb.height as usize) != Some(pixels.len())
+            || alpha.is_some_and(|samples| samples.len() != pixels.len())
+        {
+            return false;
+        }
+        let size = usize::from(width) * usize::from(height);
+        let Some(bytes) = size.checked_mul(4) else {
+            return false;
+        };
+        let mut rgba = vec![if alpha.is_some() { 0 } else { 255 }; bytes];
+        for (row, dst) in rgba
+            .chunks_exact_mut(usize::from(width) * 4)
+            .enumerate()
+            .skip(y)
+        {
+            let offset = row * stride;
+            let dst = dst.as_chunks_mut::<4>().0;
+            for i in x..usize::from(width) {
+                let [r, g, b] = pixels[offset + i];
+                dst[i] = [r, g, b, alpha.map_or(255, |samples| samples[offset + i])];
+            }
+        }
+        let pixmap = Pixmap::from_parts(
+            rgba,
+            width,
+            height,
+            PixelMetadata {
+                may_have_transparency: alpha.is_some(),
+                ..Default::default()
+            },
+        );
+        self.draw_pixmap(Arc::new(pixmap), ImageQuality::Low, transform);
+        true
     }
 
     fn draw_pixmap(&mut self, pixmap: Arc<Pixmap>, quality: ImageQuality, transform: Affine) {

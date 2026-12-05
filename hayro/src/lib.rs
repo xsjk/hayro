@@ -323,7 +323,7 @@ pub fn render_into<'a>(
         page.xref(),
         interpreter_settings.clone(),
     );
-    render_target(page, cache, render_settings, ctx, transform, |device| {
+    render_target(page, cache, render_settings, ctx, transform, |device, _| {
         interpret_page(page, &mut state, device);
     });
 }
@@ -334,7 +334,7 @@ fn render_target(
     render_settings: &RenderSettings,
     ctx: &mut RenderContext,
     transform: Affine,
-    draw: impl FnOnce(&mut Renderer<'_>),
+    draw: impl FnOnce(&mut Renderer<'_>, Rect),
 ) {
     let target = Rect::new(0.0, 0.0, ctx.width() as f64, ctx.height() as f64);
     ctx.take_current_state();
@@ -357,7 +357,7 @@ fn render_target(
         device.ctx.push_clip_rect(&crop_box);
     }
 
-    draw(&mut device);
+    draw(&mut device, target);
 
     if clip_crop_box {
         device.pop_clip();

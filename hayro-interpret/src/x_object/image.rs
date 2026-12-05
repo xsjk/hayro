@@ -178,15 +178,12 @@ impl<'a> ImageXObject<'a> {
             soft_mask = None;
         }
 
-        device.push_transparency_group(
-            context.fill_paint().alpha,
-            std::mem::take(&mut soft_mask),
-            blend_mode,
-            false,
-            false,
-        );
+        let opacity = context.fill_paint().alpha;
+        let needs_group = opacity != 1.0 || soft_mask.is_some() || blend_mode != BlendMode::Normal;
+        if needs_group {
+            device.push_transparency_group(opacity, soft_mask, blend_mode, false, false);
+        }
 
-        // The transparency group already applies the fill alpha.
         context.fill_paint_mut().alpha = 1.0;
 
         let image = if self.kind.is_mask() {
@@ -207,7 +204,9 @@ impl<'a> ImageXObject<'a> {
                 blend_mode: BlendMode::default(),
             },
         );
-        device.pop_transparency_group();
+        if needs_group {
+            device.pop_transparency_group();
+        }
 
         context.restore_state(device);
 

@@ -45,7 +45,8 @@ impl<'a> DisplayList<'a> {
     }
 
     /// Replay the list using a page-to-target transform.
-    pub fn replay(&self, device: &mut impl Device<'a>, transform: Affine) {
+    pub fn replay(&self, device: &mut impl Device<'a>, transform: Affine, target: Rect) {
+        let fill_target = target.inflate(1.0, 1.0);
         let [a, b, c, d, _, _] = transform.as_coeffs();
         let axis_aligned = (b == 0.0 && c == 0.0) || (a == 0.0 && d == 0.0);
         let draw_props = |props: &DrawProps<'a>| DrawProps {
@@ -56,7 +57,14 @@ impl<'a> DisplayList<'a> {
         for command in &self.commands {
             match command {
                 Command::Fill(path, bounds, props, fill) => {
-                    device.draw_fill(path, *bounds, draw_props(props), *fill);
+                    let props = draw_props(props);
+                    if props
+                        .transform
+                        .transform_rect_bbox(*bounds)
+                        .overlaps(fill_target)
+                    {
+                        device.draw_fill(path, *bounds, props, *fill);
+                    }
                 }
                 Command::Path(path, props, mode) => {
                     device.draw_path(path, draw_props(props), mode);

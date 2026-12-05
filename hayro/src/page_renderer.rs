@@ -42,9 +42,7 @@ impl<'a> PageRenderer<'a> {
                 settings,
                 target,
                 transform,
-                |device| {
-                    list.replay(device, transform);
-                },
+                |device, bounds| list.replay(device, transform, bounds),
             );
         } else {
             render_into(
